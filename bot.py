@@ -92,13 +92,13 @@ def tg_call(method, data=None, files=None, timeout=60):
     return body["result"]
 
 
-def get_updates(offset):
-    """Short-poll pending commands. Returns list of updates."""
+def get_updates(offset, timeout=15):
+    """Long-poll pending commands. Returns list of updates."""
     result = tg_call("getUpdates", data={
         "offset": offset,
-        "timeout": 1,
+        "timeout": timeout,
         "allowed_updates": ["message"],
-    }, timeout=20)
+    }, timeout=timeout + 10)
     return result or []
 
 
@@ -543,37 +543,40 @@ def cmd_list(state, chat_id):
 
 def process_commands(state):
     chat_id = state.get("chat_id")
-    updates = get_updates(state.get("update_offset") or 0)
-    for upd in updates:
-        state["update_offset"] = upd["update_id"] + 1
-        msg = upd.get("message") or {}
-        text = (msg.get("text") or "").strip()
-        from_chat = (msg.get("chat") or {}).get("id")
-        if not text.startswith("/"):
-            continue
-        # Only answer the chat that started the bot.
-        if chat_id and from_chat != chat_id:
-            continue
-        parts = text.split(None, 1)
-        command = parts[0].split("@")[0].lower()
-        arg = parts[1] if len(parts) > 1 else ""
-        try:
-            if command in ("/start", "/help"):
-                cmd_start(state, from_chat)
-            elif command == "/add":
-                cmd_add(state, from_chat, arg)
-            elif command == "/remove":
-                cmd_remove(state, from_chat, arg)
-            elif command == "/list":
-                cmd_list(state, from_chat)
-            else:
-                send_message(from_chat, "دستور ناشناخته. /help را بزن.")
-        except Exception as e:
-            log("command {} failed: {}".format(command, e))
+    # Poll three rounds (~45 s total) so messages sent while the bot wakes up
+    # are caught too.
+    for _ in range(3):
+        updates = get_updates(state.get("update_offset") or 0)
+        for upd in updates:
+            state["update_offset"] = upd["update_id"] + 1
+            msg = upd.get("message") or {}
+            text = (msg.get("text") or "").strip()
+            from_chat = (msg.get("chat") or {}).get("id")
+            if not text.startswith("/"):
+                continue
+            # Only answer the chat that started the bot.
+            if chat_id and from_chat != chat_id:
+                continue
+            parts = text.split(None, 1)
+            command = parts[0].split("@")[0].lower()
+            arg = parts[1] if len(parts) > 1 else ""
             try:
-                send_message(from_chat, "❌ خطا: {}".format(e))
-            except Exception:
-                pass
+                if command in ("/start", "/help"):
+                    cmd_start(state, from_chat)
+                elif command == "/add":
+                    cmd_add(state, from_chat, arg)
+                elif command == "/remove":
+                    cmd_remove(state, from_chat, arg)
+                elif command == "/list":
+                    cmd_list(state, from_chat)
+                else:
+                    send_message(from_chat, "دستور ناشناخته. /help را بزن.")
+            except Exception as e:
+                log("command {} failed: {}".format(command, e))
+                try:
+                    send_message(from_chat, "❌ خطا: {}".format(e))
+                except Exception:
+                    pass
 
 
 # --------------------------------------------------------------------------
