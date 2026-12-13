@@ -4,29 +4,51 @@
 Telegram bot that watches Twitter/X pages and forwards their latest posts
 (text, photos, videos) to Telegram. Runs every 10 minutes via GitHub Actions.
 
+FREE: no Twitter API key and no payment needed. Tweets come from free public
+mirror services (nitter RSS feeds). If you later add a TWITTER_API_KEY secret
+(twitterapi.io), the bot uses it as the preferred source.
+
 Accounts and settings live in state.json, which this script commits back to
 the repository so state survives between runs.
 """
 
+import html as html_mod
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+import time
 import traceback
+import urllib.parse
+import xml.etree.ElementTree as ET
 
 import requests
 
-TWITTER_API = "https://api.twitterapi.io"
-TWITTER_API_KEY = os.environ.get("TWITTER_API_KEY", "")
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TWITTER_API_KEY = os.environ.get("TWITTER_API_KEY", "")  # optional
 
 STATE_FILE = "state.json"
 MAX_NEW_PER_ACCOUNT = 10   # at most this many new posts forwarded per check
 MAX_MEDIA_PER_TWEET = 4    # Telegram albums hold up to 10, keep it small
 MAX_VIDEO_BYTES = 48 * 1024 * 1024  # Telegram upload limit is 50 MB
 
+# Free public nitter mirrors (checked healthy, RSS enabled). If one stops
+# working the bot automatically tries the next ones.
+NITTER_INSTANCES = [
+    "https://nitter.netbub.com",
+    "https://shitter.privacy2026.st",
+    "https://nitter.mizuki.st",
+    "https://xcopy.uk",
+]
+_preferred_nitter = [None]  # remembered across sources during one run
+
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
 session = requests.Session()
+session.headers["User-Agent"] = UA
 
 
 def log(*args):
@@ -80,16 +102,13 @@ def get_updates(offset):
     return result or []
 
 
-def send_message(chat_id, text, reply_markup=None):
-    data = {
+def send_message(chat_id, text):
+    return tg_call("sendMessage", data={
         "chat_id": chat_id,
         "text": text[:4000],
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }
-    if reply_markup:
-        data["reply_markup"] = reply_markup
-    return tg_call("sendMessage", data=data)
+    })
 
 
 def download_to_temp(url, suffix):
@@ -181,8 +200,8 @@ def send_tweet(chat_id, tweet):
             return
         except Exception as e:
             log("video send failed: {}".format(e))
-            fallback = fallback or lambda: send_message(
-                chat_id, caption + "\n🎬 لینک ویدیو: " + v["url"])
+            fallback = fallback or (lambda u=v.get("url"): send_message(
+                chat_id, caption + ("" if not u else "\n🎬 لینک ویدیو: " + u)))
 
     if photos:
         try:
@@ -203,43 +222,211 @@ def send_tweet(chat_id, tweet):
 
 
 # --------------------------------------------------------------------------
-# Twitter helpers
+# Twitter data sources (free)
 # --------------------------------------------------------------------------
 
 def fetch_tweets(username):
+    """Try several free sources; return tweets normalized to one shape:
+    {"id", "url", "text", "author":{"name","userName"}, "mediaPhotos", "mediaVideos"}.
+    Tweets are newest first."""
+    attempts = []
+    if TWITTER_API_KEY:
+        attempts.append(("twitterapi.io", lambda: fetch_twitterapi(username)))
+    instances = list(NITTER_INSTANCES)
+    if _preferred_nitter[0] in instances:
+        instances.remove(_preferred_nitter[0])
+        instances.insert(0, _preferred_nitter[0])
+    for base in instances:
+        attempts.append(("nitter:" + base, lambda b=base: fetch_nitter(b, username)))
+    attempts.append(("syndication", lambda: fetch_syndication(username)))
+
+    errors = []
+    for name, fn in attempts:
+        try:
+            tweets = fn()
+        except Exception as e:
+            log("source {} failed: {}".format(name, e))
+            errors.append("{}: {}".format(name, e))
+            time.sleep(2)
+            continue
+        if tweets:
+            if name.startswith("nitter:"):
+                _preferred_nitter[0] = name.split(":", 1)[1]
+            log("got {} tweets from {}".format(len(tweets), name))
+            return tweets
+        errors.append("{}: empty".format(name))
+    raise RuntimeError("all sources failed: " + " | ".join(errors))
+
+
+# ---- source 1: twitterapi.io (optional, if a key is configured) ----------
+
+def fetch_twitterapi(username):
     headers = {"X-API-Key": TWITTER_API_KEY}
-    resp = session.get(TWITTER_API + "/twitter/user/last_tweets",
+    resp = session.get("https://api.twitterapi.io/twitter/user/last_tweets",
                        params={"userName": username}, headers=headers, timeout=60)
     resp.raise_for_status()
     body = resp.json()
     if body.get("status") != "success":
-        raise RuntimeError("twitterapi.io error: {}".format(body.get("msg") or body))
-    data = body.get("data") or {}
-    return data.get("tweets") or []
+        raise RuntimeError(body.get("msg") or body)
+    tweets = []
+    for t in (body.get("data") or {}).get("tweets") or []:
+        if t.get("isRetweet"):
+            continue
+        author = t.get("author") or {}
+        photos = [m.get("url") for m in t.get("mediaPhotos") or [] if m.get("url")]
+        videos = []
+        for v in t.get("mediaVideos") or []:
+            mp4s = [x for x in (v.get("variants") or [])
+                    if str(x.get("contentType") or "").lower() == "video/mp4"]
+            if mp4s:
+                best = max(mp4s, key=lambda x: x.get("bitrate") or 0)
+                videos.append({"url": best.get("url")})
+        tweets.append({
+            "id": t.get("id"),
+            "url": t.get("url"),
+            "text": t.get("text") or "",
+            "author": {"name": author.get("name") or username,
+                       "userName": author.get("userName") or username},
+            "mediaPhotos": photos,
+            "mediaVideos": videos,
+        })
+    return tweets
 
+
+# ---- source 2: nitter mirrors (free, no account) --------------------------
+
+def nitter_media_url(u):
+    """Turn a nitter-proxied media URL into the real twimg URL."""
+    u = (u or "").strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if re.match(r"^https://(pbs|video)\.twimg\.com/", u):
+        return u
+    m = re.match(r"^https?://[^/]+/(pic|video)/(.+)$", u)
+    if not m:
+        return None
+    kind, rest = m.group(1), m.group(2)
+    if kind == "video":
+        first = rest.split("/", 1)[0]
+        if first.isdigit() and "/" in rest:
+            rest = rest.split("/", 1)[1]
+    host = "pbs.twimg.com" if kind == "pic" else "video.twimg.com"
+    return "https://{}/{}".format(host, urllib.parse.unquote(rest))
+
+
+def resolve_video(tid):
+    """Get the direct video URL of one tweet from the public syndication API."""
+    try:
+        token = re.sub(r"(0+|\.)", "", str(int(tid) / 1e15 * math.pi))
+        r = session.get("https://cdn.syndication.twimg.com/tweet-result",
+                        params={"id": tid, "lang": "en", "token": token},
+                        headers={"Accept": "application/json"}, timeout=30)
+        r.raise_for_status()
+        d = r.json()
+    except Exception as e:
+        log("video resolve failed for tweet {}: {}".format(tid, e))
+        return []
+    videos = []
+    media = d.get("mediaDetails")
+    if media is None:
+        legacy = d.get("legacy") or {}
+        media = (legacy.get("extended_entities") or {}).get("media") or []
+    for m in media:
+        if m.get("type") in ("video", "animated_gif"):
+            variants = (m.get("video_info") or {}).get("variants") or []
+            mp4s = [v for v in variants
+                    if str(v.get("content_type") or "").lower() == "video/mp4"]
+            if mp4s:
+                best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
+                videos.append({"url": best.get("url")})
+    return videos
+
+
+def fetch_nitter(base, username):
+    url = "{}/{}/rss".format(base, username)
+    r = session.get(url, timeout=60)
+    r.raise_for_status()
+    if not r.text.lstrip().startswith(("<?xml", "<rss")):
+        raise RuntimeError("not an RSS feed: " + r.text[:100])
+    root = ET.fromstring(r.content)
+    tweets = []
+    for item in root.iter("item"):
+        title = html_mod.unescape((item.findtext("title") or "").strip())
+        guid = (item.findtext("guid") or item.findtext("link") or "").strip()
+        m = re.search(r"(\d{10,})", guid)
+        if not m or title.startswith("RT @"):
+            continue
+        tid = m.group(1)
+        desc = item.findtext("description") or ""
+        photos = []
+        for src in re.findall(r'(?:src|href)="([^"]+)"', desc):
+            real = nitter_media_url(src)
+            if real and "/media/" in real:
+                photos.append(real)
+        videos = []
+        if re.search(r"\bVideo\b", desc):
+            videos = resolve_video(tid)
+        creator = item.findtext("{http://purl.org/dc/elements/1.1/}creator") or "@" + username
+        tweets.append({
+            "id": tid,
+            "url": "https://x.com/{}/status/{}".format(username, tid),
+            "text": title,
+            "author": {"name": creator.lstrip("@") or username, "userName": username},
+            "mediaPhotos": photos[:MAX_MEDIA_PER_TWEET],
+            "mediaVideos": videos,
+        })
+    return tweets
+
+
+# ---- source 3: twitter's own free syndication endpoint ---------------------
+
+def fetch_syndication(username):
+    url = "https://syndication.twitter.com/srv/timeline-profile/screen-name/" + username
+    r = session.get(url, headers={"Accept": "application/json"}, timeout=60)
+    r.raise_for_status()
+    data = r.json()
+    entries = (data.get("timeline") or {}).get("entries") or []
+    tweets = []
+    for e in entries:
+        item = ((e.get("content") or {}).get("itemContent")) or {}
+        result = (item.get("tweet_results") or {}).get("result") or {}
+        legacy = result.get("legacy") or {}
+        tid = legacy.get("id_str") or result.get("id_str") or result.get("rest_id")
+        full = legacy.get("full_text") or ""
+        if not tid or full.startswith("RT @"):
+            continue
+        author = (((result.get("core") or {}).get("user_results") or {})
+                  .get("result") or {}).get("legacy") or {}
+        photos, videos = [], []
+        media = (legacy.get("extended_entities") or legacy.get("entities") or {}).get("media") or []
+        for m in media:
+            if m.get("type") in ("video", "animated_gif"):
+                variants = (m.get("video_info") or {}).get("variants") or []
+                mp4s = [v for v in variants
+                        if str(v.get("content_type") or "").lower() == "video/mp4"]
+                if mp4s:
+                    best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
+                    videos.append({"url": best.get("url")})
+            elif m.get("media_url_https"):
+                photos.append(m["media_url_https"])
+        tweets.append({
+            "id": tid,
+            "url": "https://x.com/{}/status/{}".format(username, tid),
+            "text": full,
+            "author": {"name": author.get("name") or username,
+                       "userName": author.get("screen_name") or username},
+            "mediaPhotos": photos,
+            "mediaVideos": videos,
+        })
+    return tweets
+
+
+# --------------------------------------------------------------------------
+# Formatting
+# --------------------------------------------------------------------------
 
 def extract_media(tweet):
-    photos, videos = [], []
-    for m in tweet.get("mediaPhotos") or []:
-        if m.get("url"):
-            photos.append(m["url"])
-    for v in tweet.get("mediaVideos") or []:
-        url = None
-        variants = v.get("variants") or []
-        mp4s = [x for x in variants
-                if str(x.get("contentType") or "").lower() == "video/mp4"]
-        if mp4s:
-            best = max(mp4s, key=lambda x: x.get("bitrate") or 0)
-            url = best.get("url")
-        elif v.get("url"):
-            url = v.get("url")
-        if url:
-            videos.append({"url": url})
-    return photos, videos
-
-
-def html_escape(s):
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return tweet.get("mediaPhotos") or [], tweet.get("mediaVideos") or []
 
 
 def build_caption(tweet):
@@ -249,7 +436,7 @@ def build_caption(tweet):
     text = html_escape((tweet.get("text") or "").strip())
     if len(text) > 900:
         text = text[:900] + "…"
-    url = html_escape(tweet.get("url") or "https://x.com/{}/".format(username))
+    url = html_escape(tweet.get("url") or "")
     parts = []
     if name or username:
         parts.append("🐦 <b>{} (@{})</b>".format(name, username))
@@ -258,6 +445,10 @@ def build_caption(tweet):
     if url:
         parts.append('🔗 <a href="{}">مشاهده در توییتر</a>'.format(url))
     return "\n\n".join(parts)
+
+
+def html_escape(s):
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def extract_username(arg):
@@ -317,6 +508,7 @@ def cmd_add(state, chat_id, arg):
         "username": (newest.get("author") or {}).get("userName") or username,
         "label": (newest.get("author") or {}).get("name") or username,
         "last_id": newest.get("id"),
+        "fails": 0,
     }
     state["accounts"].append(acc)
     send_message(
@@ -393,14 +585,13 @@ def check_account(state, acc, chat_id):
     if not tweets:
         log("no tweets for @{}".format(acc["username"]))
         return
+    acc["fails"] = 0
     last_id = acc.get("last_id")
     # Tweets come newest first; keep only those newer than what we sent.
     new_tweets = []
     for t in tweets:
         if last_id and int(t.get("id") or 0) <= int(last_id):
             break
-        if t.get("isRetweet"):
-            continue  # skip pure retweets
         new_tweets.append(t)
     if last_id is None:
         # Freshly added account: remember the newest tweet, send nothing old.
@@ -420,10 +611,17 @@ def check_account(state, acc, chat_id):
 
 
 def main():
-    if not BOT_TOKEN or not TWITTER_API_KEY:
-        log("ERROR: TELEGRAM_BOT_TOKEN and TWITTER_API_KEY environment "
-            "variables must be set (GitHub repo Secrets).")
+    if not BOT_TOKEN:
+        log("ERROR: TELEGRAM_BOT_TOKEN is not set. Add it in GitHub: "
+            "Settings > Secrets and variables > Actions.")
         return  # exit cleanly so Actions does not mark every run as failed
+
+    try:
+        me = tg_call("getMe")
+        log("Bot connected: @{}".format(me.get("username")))
+    except Exception as e:
+        log("ERROR: bot token seems invalid: {}".format(e))
+        return
 
     state = load_state()
 
@@ -437,13 +635,19 @@ def main():
             try:
                 check_account(state, acc, chat_id)
             except Exception as e:
-                log("account @{} check failed: {}".format(acc["username"], e))
+                acc["fails"] = (acc.get("fails") or 0) + 1
+                log("account @{} check failed ({} in a row): {}".format(
+                    acc["username"], acc["fails"], e))
                 traceback.print_exc()
-                try:
-                    send_message(chat_id, "⚠️ خطا در بررسی پیج @{}: {}".format(
-                        acc["username"], e))
-                except Exception:
-                    pass
+                # Warn only if failures keep happening for a long time
+                # (sources are free mirrors, a single miss is normal).
+                if acc["fails"] in (12, 72, 144):
+                    try:
+                        send_message(chat_id, "⚠️ پیج @{} مدتی است که در دسترس نیست؛ "
+                                              "دوباره تلاش می‌کنم.".format(acc["username"]))
+                    except Exception:
+                        pass
+            time.sleep(2)
 
     save_state(state)
 

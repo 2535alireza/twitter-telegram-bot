@@ -30,7 +30,7 @@ jobs:
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TWITTER_API_KEY: ${{ secrets.TWITTER_API_KEY }}
+          TWITTER_API_KEY: ${{ secrets.TWITTER_API_KEY }}   # optional, not needed
         run: python bot.py
 
       - name: Commit state
