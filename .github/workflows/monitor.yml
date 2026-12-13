@@ -1,6 +1,8 @@
 name: Twitter Monitor
 
 on:
+  push:
+    branches: [main]        # also runs right after every change
   schedule:
     - cron: "*/10 * * * *"   # every 10 minutes (UTC)
   workflow_dispatch:          # allows manual "Run workflow" button
