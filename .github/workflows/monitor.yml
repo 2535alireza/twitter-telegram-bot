@@ -1,0 +1,47 @@
+name: Twitter Monitor
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 minutes (UTC)
+  workflow_dispatch:          # allows manual "Run workflow" button
+
+permissions:
+  contents: write
+
+concurrency:
+  group: twitter-monitor
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TWITTER_API_KEY: ${{ secrets.TWITTER_API_KEY }}
+        run: python bot.py
+
+      - name: Commit state
+        run: |
+          git config user.name "twitter-monitor-bot"
+          git config user.email "actions@github.com"
+          git add state.json
+          if git diff --cached --quiet; then
+            echo "No state change"
+          else
+            git commit -m "chore: update bot state"
+            git pull --rebase origin main || true
+            git push
+          fi
