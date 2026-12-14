@@ -12,6 +12,8 @@ Accounts and settings live in state.json, which this script commits back to
 the repository so state survives between runs.
 """
 
+import base64
+import hashlib
 import html as html_mod
 import json
 import math
@@ -24,12 +26,15 @@ import traceback
 import urllib.parse
 import xml.etree.ElementTree as ET
 
+from cryptography.fernet import Fernet
+
 import requests
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TWITTER_API_KEY = os.environ.get("TWITTER_API_KEY", "")  # optional
 
-STATE_FILE = "state.json"
+STATE_FILE = "state.json"       # legacy, plain (only used to migrate old data)
+STATE_FILE_ENC = "state.bin"    # encrypted state (key derived from the bot token)
 MAX_NEW_PER_ACCOUNT = 10   # at most this many new posts forwarded per check
 MAX_MEDIA_PER_TWEET = 4    # Telegram albums hold up to 10, keep it small
 MAX_VIDEO_BYTES = 48 * 1024 * 1024  # Telegram upload limit is 50 MB
@@ -59,12 +64,26 @@ def log(*args):
 # State helpers
 # --------------------------------------------------------------------------
 
+def _fernet():
+    """Encryption key derived from the bot token (never stored anywhere)."""
+    digest = hashlib.sha256(("tgmon:" + BOT_TOKEN).encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
 def load_state():
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
+    state = None
+    if BOT_TOKEN:
+        try:
+            with open(STATE_FILE_ENC, "rb") as f:
+                state = json.loads(_fernet().decrypt(f.read()).decode("utf-8"))
+        except Exception:
+            state = None
+    if state is None:
+        try:  # migrate an old plain state.json if it exists
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            state = {}
     state.setdefault("chat_id", None)
     state.setdefault("update_offset", None)
     state.setdefault("accounts", [])
@@ -72,8 +91,18 @@ def load_state():
 
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+    if BOT_TOKEN:
+        blob = _fernet().encrypt(
+            json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
+        with open(STATE_FILE_ENC, "wb") as f:
+            f.write(blob)
+        try:
+            os.unlink(STATE_FILE)
+        except OSError:
+            pass
+    else:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
 
 
 # --------------------------------------------------------------------------
