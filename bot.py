@@ -254,10 +254,10 @@ def send_tweet(chat_id, tweet):
 # Twitter data sources (free)
 # --------------------------------------------------------------------------
 
-def fetch_tweets(username):
+def fetch_tweets(username, rounds=1):
     """Try several free sources; return tweets normalized to one shape:
     {"id", "url", "text", "author":{"name","userName"}, "mediaPhotos", "mediaVideos"}.
-    Tweets are newest first."""
+    Tweets are newest first. With rounds > 1 the whole chain is retried."""
     attempts = []
     if TWITTER_API_KEY:
         attempts.append(("twitterapi.io", lambda: fetch_twitterapi(username)))
@@ -269,22 +269,28 @@ def fetch_tweets(username):
         attempts.append(("nitter:" + base, lambda b=base: fetch_nitter(b, username)))
     attempts.append(("syndication", lambda: fetch_syndication(username)))
 
-    errors = []
-    for name, fn in attempts:
-        try:
-            tweets = fn()
-        except Exception as e:
-            log("source {} failed: {}".format(name, e))
-            errors.append("{}: {}".format(name, e))
-            time.sleep(2)
-            continue
-        if tweets:
-            if name.startswith("nitter:"):
-                _preferred_nitter[0] = name.split(":", 1)[1]
-            log("got {} tweets from {}".format(len(tweets), name))
-            return tweets
-        errors.append("{}: empty".format(name))
-    raise RuntimeError("all sources failed: " + " | ".join(errors))
+    last_error = "unknown"
+    for round_no in range(rounds):
+        if round_no:
+            time.sleep(10)
+        errors = []
+        for name, fn in attempts:
+            try:
+                tweets = fn()
+            except Exception as e:
+                log("source {} failed: {}".format(name, e))
+                errors.append(name)
+                time.sleep(2)
+                continue
+            if tweets:
+                if name.startswith("nitter:"):
+                    _preferred_nitter[0] = name.split(":", 1)[1]
+                log("got {} tweets from {}".format(len(tweets), name))
+                return tweets
+            errors.append(name)
+        last_error = "no source had data: " + ", ".join(errors)
+        log(last_error)
+    raise RuntimeError(last_error)
 
 
 # ---- source 1: twitterapi.io (optional, if a key is configured) ----------
@@ -528,7 +534,17 @@ def cmd_add(state, chat_id, arg):
         send_message(chat_id, "⚠️ پیج @{} قبلا اضافه شده است.".format(username))
         return
     send_message(chat_id, "⏳ در حال بررسی پیج @{}...".format(username))
-    tweets = fetch_tweets(username)
+    try:
+        tweets = fetch_tweets(username, rounds=2)
+    except Exception:
+        send_message(
+            chat_id,
+            "⚠️ الان هیچ منبعی برای @{} جواب نداد. سرویس‌های رایگان گاهی شلوغ یا محدود می‌شوند.\n"
+            "چند دقیقه دیگر دوباره بفرست: /add {}\n"
+            "اگر باز هم نشد، احتمالاً این پیج از دید بازدیدکنندهٔ مهمان مخفی است "
+            "(بعضی پیج‌های حساس/سنی را توییتر فقط به کاربر واردشده نشان می‌دهد) "
+            "و با روش رایگان قابل دریافت نیست.".format(username, username))
+        return
     if not tweets:
         send_message(chat_id, "❌ پیج @{} پیدا نشد یا توییتی ندارد.".format(username))
         return
