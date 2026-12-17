@@ -46,8 +46,15 @@ jobs:
             echo "No state change"
           else
             git commit -m "chore: update bot state"
-            git pull --rebase origin main || true
-            git push
+            for i in 1 2 3; do
+              git fetch origin main
+              if git rebase origin/main; then
+                if git push; then break; fi
+              else
+                git rebase --abort || true
+              fi
+              sleep 5
+            done
           fi
 
       - name: Wait ~9 minutes, then start the next run (keeps the loop reliable)

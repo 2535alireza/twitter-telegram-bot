@@ -37,7 +37,7 @@ STATE_FILE = "state.json"       # legacy, plain (only used to migrate old data)
 STATE_FILE_ENC = "state.bin"    # encrypted state (key derived from the bot token)
 MAX_NEW_PER_ACCOUNT = 10   # at most this many new posts forwarded per check
 MAX_MEDIA_PER_TWEET = 4    # Telegram albums hold up to 10, keep it small
-MAX_VIDEO_BYTES = 48 * 1024 * 1024  # Telegram upload limit is 50 MB
+MAX_VIDEO_BYTES = 49 * 1024 * 1024  # Telegram bots cannot upload more than 50 MB
 
 # Free public nitter mirrors (checked healthy, RSS enabled). If one stops
 # working the bot automatically tries the next ones.
@@ -70,6 +70,13 @@ def _fernet():
     return Fernet(base64.urlsafe_b64encode(digest))
 
 
+_state_marker = {"json": None}  # last serialized state; to skip no-op writes
+
+
+def _set_state_marker(state):
+    _state_marker["json"] = json.dumps(state, ensure_ascii=False, sort_keys=True)
+
+
 def load_state():
     state = None
     if BOT_TOKEN:
@@ -87,15 +94,21 @@ def load_state():
     state.setdefault("chat_id", None)
     state.setdefault("update_offset", None)
     state.setdefault("accounts", [])
+    for acc in state["accounts"]:
+        acc.setdefault("seen", [])
+    _set_state_marker(state)
     return state
 
 
 def save_state(state):
+    blob = json.dumps(state, ensure_ascii=False, sort_keys=True)
+    if _state_marker["json"] == blob:
+        return  # nothing changed; keep the old file so git sees no change
+    _state_marker["json"] = blob
     if BOT_TOKEN:
-        blob = _fernet().encrypt(
-            json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
+        data = _fernet().encrypt(json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8"))
         with open(STATE_FILE_ENC, "wb") as f:
-            f.write(blob)
+            f.write(data)
         try:
             os.unlink(STATE_FILE)
         except OSError:
@@ -220,17 +233,23 @@ def send_tweet(chat_id, tweet):
     caption = build_caption(tweet)
     photos, videos = extract_media(tweet)
 
-    # If nothing worked, at least send the text + link.
-    fallback = None
-
+    # Videos: try the biggest quality first, then smaller ones; if none
+    # fits (Telegram caps uploads at 50 MB), send the link instead.
     for v in videos:
-        try:
-            send_video(chat_id, caption, v["url"])
+        urls = v.get("urls") or []
+        sent = False
+        for url in urls:
+            try:
+                send_video(chat_id, caption, url)
+                sent = True
+                break
+            except Exception as e:
+                log("video send failed: {}".format(e))
+        if sent:
             return
-        except Exception as e:
-            log("video send failed: {}".format(e))
-            fallback = fallback or (lambda u=v.get("url"): send_message(
-                chat_id, caption + ("" if not u else "\n🎬 لینک ویدیو: " + u)))
+        if urls:
+            send_message(chat_id, caption + "\n🎬 ارسال فایل ممکن نشد؛ لینک ویدیو: " + urls[0])
+            return
 
     if photos:
         try:
@@ -241,11 +260,8 @@ def send_tweet(chat_id, tweet):
             return
         except Exception as e:
             log("photo send failed: {}".format(e))
-            fallback = fallback or (lambda: send_message(chat_id, caption))
-
-    if fallback:
-        fallback()
-        return
+            send_message(chat_id, caption)
+            return
     if caption:
         send_message(chat_id, caption)
 
@@ -311,11 +327,12 @@ def fetch_twitterapi(username):
         photos = [m.get("url") for m in t.get("mediaPhotos") or [] if m.get("url")]
         videos = []
         for v in t.get("mediaVideos") or []:
-            mp4s = [x for x in (v.get("variants") or [])
-                    if str(x.get("contentType") or "").lower() == "video/mp4"]
+            mp4s = [(x.get("bitrate") or 0, x.get("url"))
+                    for x in (v.get("variants") or [])
+                    if str(x.get("contentType") or "").lower() == "video/mp4" and x.get("url")]
             if mp4s:
-                best = max(mp4s, key=lambda x: x.get("bitrate") or 0)
-                videos.append({"url": best.get("url")})
+                urls = [u for _, u in sorted(mp4s, key=lambda p: -p[0])]
+                videos.append({"urls": urls})
         tweets.append({
             "id": t.get("id"),
             "url": t.get("url"),
@@ -369,11 +386,11 @@ def resolve_video(tid):
     for m in media:
         if m.get("type") in ("video", "animated_gif"):
             variants = (m.get("video_info") or {}).get("variants") or []
-            mp4s = [v for v in variants
-                    if str(v.get("content_type") or "").lower() == "video/mp4"]
+            mp4s = [(v.get("bitrate") or 0, v.get("url")) for v in variants
+                    if str(v.get("content_type") or "").lower() == "video/mp4" and v.get("url")]
             if mp4s:
-                best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
-                videos.append({"url": best.get("url")})
+                urls = [u for _, u in sorted(mp4s, key=lambda p: -p[0])]
+                videos.append({"urls": urls})
     return videos
 
 
@@ -437,11 +454,11 @@ def fetch_syndication(username):
         for m in media:
             if m.get("type") in ("video", "animated_gif"):
                 variants = (m.get("video_info") or {}).get("variants") or []
-                mp4s = [v for v in variants
-                        if str(v.get("content_type") or "").lower() == "video/mp4"]
+                mp4s = [(v.get("bitrate") or 0, v.get("url")) for v in variants
+                        if str(v.get("content_type") or "").lower() == "video/mp4" and v.get("url")]
                 if mp4s:
-                    best = max(mp4s, key=lambda v: v.get("bitrate") or 0)
-                    videos.append({"url": best.get("url")})
+                    urls = [u for _, u in sorted(mp4s, key=lambda p: -p[0])]
+                    videos.append({"urls": urls})
             elif m.get("media_url_https"):
                 photos.append(m["media_url_https"])
         tweets.append({
@@ -511,13 +528,23 @@ def find_account(state, username):
 HELP_TEXT = (
     "سلام! 👋\n"
     "من هر ۱۰ دقیقه پیج‌های توییتری که اضافه می‌کنی را چک می‌کنم و پست‌های جدید "
-    "(متن، عکس و ویدیو) را همین‌جا می‌فرستم.\n\n"
+    "(متن، عکس و ویدیو) را همین‌جا می‌فرستم. هر پست فقط یک‌بار فرستاده می‌شود.\n\n"
     "دستورها:\n"
-    "➕ /add نام_پیج — مثلا: /add cnn یا /add @cnn یا لینک پرفایل\n"
+    "➕ /add نام_پیج — اضافه‌کردن پیج و فرستادن آخرین پست‌های مدیادارش\n"
     "➖ /remove نام_پیج — حذف یک پیج\n"
+    "📤 /send نام_پیج — ارسال مجدد آخرین مدیاهای یک پیج\n"
     "📋 /list — نمایش پیج‌های ثبت‌شده\n"
     "❓ /help — همین راهنما"
 )
+
+BOT_COMMANDS = [
+    {"command": "start", "description": "شروع و راهنما"},
+    {"command": "add", "description": "اضافه‌کردن پیج، مثل /add cnn"},
+    {"command": "remove", "description": "حذف پیج، مثل /remove cnn"},
+    {"command": "send", "description": "ارسال مجدد آخرین مدیاها، مثل /send cnn"},
+    {"command": "list", "description": "لیست پیج‌های ثبت‌شده"},
+    {"command": "help", "description": "راهنما"},
+]
 
 
 def cmd_start(state, chat_id):
@@ -554,12 +581,25 @@ def cmd_add(state, chat_id, arg):
         "label": (newest.get("author") or {}).get("name") or username,
         "last_id": newest.get("id"),
         "fails": 0,
+        "seen": [],
     }
     state["accounts"].append(acc)
     send_message(
         chat_id,
         "✅ پیج <b>@{}</b> اضافه شد. از این به بعد هر ۱۰ دقیقه چک می‌کنم و پست‌های جدیدش را می‌فرستم.\n"
-        "برای دیدن لیست: /list".format(acc["username"]))
+        "حالا آخرین پست‌های مدیادارش را برایت می‌فرستم...".format(acc["username"]))
+    # Backfill: send the latest posts that contain media (up to 10, oldest first).
+    media_posts = [t for t in tweets if t.get("mediaPhotos") or t.get("mediaVideos")]
+    backfill = list(reversed(media_posts))[:MAX_NEW_PER_ACCOUNT]
+    for t in backfill:
+        try:
+            send_tweet(chat_id, t)
+        except Exception as e:
+            log("backfill send failed: {}".format(e))
+    _remember_seen(acc, tweets)
+    if backfill:
+        send_message(chat_id, "📤 {} پست اخیر از @{} فرستاده شد. از این به بعد فقط پست‌های تازه می‌آیند.".format(
+            len(backfill), acc["username"]))
 
 
 def cmd_remove(state, chat_id, arg):
@@ -584,6 +624,32 @@ def cmd_list(state, chat_id):
         lines.append("• @{} — <a href=\"https://x.com/{}\">پروفایل</a>".format(
             html_escape(acc["username"]), html_escape(acc["username"])))
     send_message(chat_id, "\n".join(lines))
+
+
+def cmd_send(state, chat_id, arg):
+    """Re-send the latest media posts of a page on request."""
+    username = extract_username(arg)
+    if not username:
+        send_message(chat_id, "❌ مثال: /send cnn")
+        return
+    acc = find_account(state, username)
+    if not acc:
+        send_message(chat_id, "⚠️ پیج @{} هنوز اضافه نشده. اول: /add {}".format(username, username))
+        return
+    send_message(chat_id, "⏳ در حال ارسال مجدد آخرین مدیاهای @{}...".format(username))
+    tweets = fetch_tweets(username, rounds=2)
+    media_posts = [t for t in tweets if t.get("mediaPhotos") or t.get("mediaVideos")]
+    send_list = list(reversed(media_posts))[:MAX_NEW_PER_ACCOUNT]  # oldest first
+    if not send_list:
+        send_message(chat_id, "📭 در ۲۰ پست اخیر @{} مدیایی پیدا نشد.".format(username))
+    for t in send_list:
+        try:
+            send_tweet(chat_id, t)
+        except Exception as e:
+            log("re-send failed: {}".format(e))
+    _remember_seen(acc, tweets)
+    if send_list:
+        send_message(chat_id, "✅ {} پست از @{} ارسال شد.".format(len(send_list), username))
 
 
 def process_commands(state):
@@ -612,6 +678,8 @@ def process_commands(state):
                     cmd_add(state, from_chat, arg)
                 elif command == "/remove":
                     cmd_remove(state, from_chat, arg)
+                elif command == "/send":
+                    cmd_send(state, from_chat, arg)
                 elif command == "/list":
                     cmd_list(state, from_chat)
                 else:
@@ -628,34 +696,42 @@ def process_commands(state):
 # Monitoring
 # --------------------------------------------------------------------------
 
+def _remember_seen(acc, tweets):
+    """Add every id currently in the feed to the account's seen-list."""
+    seen = set(acc.get("seen") or [])
+    seen.update(t.get("id") for t in tweets if t.get("id"))
+    acc["seen"] = list(seen)[-200:]
+
+
 def check_account(state, acc, chat_id):
     tweets = fetch_tweets(acc["username"])
     if not tweets:
         log("no tweets for @{}".format(acc["username"]))
         return
     acc["fails"] = 0
+    seen = set(acc.get("seen") or [])
     last_id = acc.get("last_id")
-    # Tweets come newest first; keep only those newer than what we sent.
-    new_tweets = []
-    for t in tweets:
-        if last_id and int(t.get("id") or 0) <= int(last_id):
-            break
-        new_tweets.append(t)
-    if last_id is None:
-        # Freshly added account: remember the newest tweet, send nothing old.
-        acc["last_id"] = tweets[0].get("id")
-        log("initialized @{} at tweet {}".format(acc["username"], acc["last_id"]))
-        return
-    new_tweets = list(reversed(new_tweets))[:MAX_NEW_PER_ACCOUNT]  # oldest first
-    for t in new_tweets:
+    if not seen and last_id:
+        # Account existed before the seen-list upgrade: treat everything in
+        # the feed up to last_id as already sent, so nothing repeats.
+        for t in tweets:
+            tid = t.get("id")
+            if tid and int(tid) <= int(last_id):
+                seen.add(tid)
+    # Tweets come newest first; keep the ones we have not sent yet.
+    fresh = [t for t in tweets if t.get("id") and t.get("id") not in seen]
+    fresh = list(reversed(fresh))[:MAX_NEW_PER_ACCOUNT]  # oldest first
+    for t in fresh:
         try:
             send_tweet(chat_id, t)
         except Exception as e:
             log("failed to send tweet {}: {}".format(t.get("id"), e))
-        if t.get("id"):
-            acc["last_id"] = t["id"]
-    if new_tweets:
-        log("sent {} new tweets from @{}".format(len(new_tweets), acc["username"]))
+    # Whatever is in the feed right now counts as seen, so the next run
+    # never repeats it (this is what stops the duplicate videos).
+    _remember_seen(acc, tweets)
+    acc["last_id"] = tweets[0].get("id") or acc.get("last_id")
+    if fresh:
+        log("sent {} new tweets from @{}".format(len(fresh), acc["username"]))
 
 
 def main():
@@ -670,6 +746,12 @@ def main():
     except Exception as e:
         log("ERROR: bot token seems invalid: {}".format(e))
         return
+
+    # Keep the Telegram command menu (the ☰ button in the chat) up to date.
+    try:
+        tg_call("setMyCommands", data={"commands": BOT_COMMANDS})
+    except Exception as e:
+        log("setMyCommands failed: {}".format(e))
 
     state = load_state()
 
