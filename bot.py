@@ -652,44 +652,111 @@ def cmd_send(state, chat_id, arg):
         send_message(chat_id, "✅ {} پست از @{} ارسال شد.".format(len(send_list), username))
 
 
-def process_commands(state):
+def handle_update(state, upd, chat_id):
+    state["update_offset"] = upd["update_id"] + 1
+    msg = upd.get("message") or {}
+    text = (msg.get("text") or "").strip()
+    from_chat = (msg.get("chat") or {}).get("id")
+    if not text.startswith("/"):
+        return
+    # Only answer the chat that started the bot.
+    if chat_id and from_chat != chat_id:
+        return
+    parts = text.split(None, 1)
+    command = parts[0].split("@")[0].lower()
+    arg = parts[1] if len(parts) > 1 else ""
+    try:
+        if command in ("/start", "/help"):
+            cmd_start(state, from_chat)
+        elif command == "/add":
+            cmd_add(state, from_chat, arg)
+        elif command == "/remove":
+            cmd_remove(state, from_chat, arg)
+        elif command == "/send":
+            cmd_send(state, from_chat, arg)
+        elif command == "/list":
+            cmd_list(state, from_chat)
+        else:
+            send_message(from_chat, "دستور ناشناخته. /help را بزن.")
+    except Exception as e:
+        log("command {} failed: {}".format(command, e))
+        try:
+            send_message(from_chat, "❌ خطا: {}".format(e))
+        except Exception:
+            pass
+
+
+def _poll_once(state, timeout=15):
+    """One getUpdates round. Returns True if any update was processed."""
+    try:
+        updates = get_updates(state.get("update_offset") or 0, timeout=timeout)
+    except Exception as e:
+        if "409" in str(e):  # another poller is active; back off
+            log("another poller is active, waiting a bit")
+            time.sleep(15)
+            return False
+        raise
     chat_id = state.get("chat_id")
-    # Poll three rounds (~45 s total) so messages sent while the bot wakes up
-    # are caught too.
-    for _ in range(3):
-        updates = get_updates(state.get("update_offset") or 0)
+    for upd in updates:
+        handle_update(state, upd, chat_id)
+    return bool(updates)
+
+
+def process_commands(state, rounds=3):
+    for _ in range(rounds):
+        _poll_once(state, timeout=15)
+
+
+LISTEN_MINUTES = 28   # listener keeps running this long per job, then the
+CHECK_INTERVAL = 600  # job commits state and starts the next listener job
+
+
+def listen(state):
+    """Stay online answering commands instantly and checking pages every
+    ~10 minutes, for up to LISTEN_MINUTES. GitHub Actions then commits the
+    state and starts the next listener, so the loop never ends."""
+    deadline = time.time() + LISTEN_MINUTES * 60
+    next_check = time.time()
+    while time.time() < deadline:
+        try:
+            updates = get_updates(state.get("update_offset") or 0, timeout=50)
+        except Exception as e:
+            if "409" in str(e):
+                log("another poller is active, waiting a bit")
+                time.sleep(15)
+                continue
+            raise
+        chat_id = state.get("chat_id")
         for upd in updates:
-            state["update_offset"] = upd["update_id"] + 1
-            msg = upd.get("message") or {}
-            text = (msg.get("text") or "").strip()
-            from_chat = (msg.get("chat") or {}).get("id")
-            if not text.startswith("/"):
-                continue
-            # Only answer the chat that started the bot.
-            if chat_id and from_chat != chat_id:
-                continue
-            parts = text.split(None, 1)
-            command = parts[0].split("@")[0].lower()
-            arg = parts[1] if len(parts) > 1 else ""
-            try:
-                if command in ("/start", "/help"):
-                    cmd_start(state, from_chat)
-                elif command == "/add":
-                    cmd_add(state, from_chat, arg)
-                elif command == "/remove":
-                    cmd_remove(state, from_chat, arg)
-                elif command == "/send":
-                    cmd_send(state, from_chat, arg)
-                elif command == "/list":
-                    cmd_list(state, from_chat)
-                else:
-                    send_message(from_chat, "دستور ناشناخته. /help را بزن.")
-            except Exception as e:
-                log("command {} failed: {}".format(command, e))
+            handle_update(state, upd, chat_id)
+        if time.time() >= next_check:
+            _check_all(state)
+            next_check = time.time() + CHECK_INTERVAL
+        save_state(state)
+    log("listener cycle finished")
+
+
+def _check_all(state):
+    chat_id = state.get("chat_id")
+    if not chat_id:
+        return
+    for acc in list(state["accounts"]):
+        try:
+            check_account(state, acc, chat_id)
+        except Exception as e:
+            acc["fails"] = (acc.get("fails") or 0) + 1
+            log("account @{} check failed ({} in a row): {}".format(
+                acc["username"], acc["fails"], e))
+            traceback.print_exc()
+            # Warn only if failures keep happening for a long time
+            # (sources are free mirrors, a single miss is normal).
+            if acc["fails"] in (12, 72, 144):
                 try:
-                    send_message(from_chat, "❌ خطا: {}".format(e))
+                    send_message(chat_id, "⚠️ پیج @{} مدتی است که در دسترس نیست؛ "
+                                          "دوباره تلاش می‌کنم.".format(acc["username"]))
                 except Exception:
                     pass
+        time.sleep(2)
 
 
 # --------------------------------------------------------------------------
@@ -750,34 +817,21 @@ def main():
     # Keep the Telegram command menu (the ☰ button in the chat) up to date.
     try:
         tg_call("setMyCommands", data={"commands": BOT_COMMANDS})
+        tg_call("setChatMenuButton",
+                data={"menu_button": {"type": "commands"}})
+        log("command menu registered")
     except Exception as e:
         log("setMyCommands failed: {}".format(e))
 
     state = load_state()
 
-    # 1) Answer pending commands (/add, /remove, ...).
-    process_commands(state)
-
-    # 2) Check every account for new posts.
-    chat_id = state.get("chat_id")
-    if chat_id:
-        for acc in list(state["accounts"]):
-            try:
-                check_account(state, acc, chat_id)
-            except Exception as e:
-                acc["fails"] = (acc.get("fails") or 0) + 1
-                log("account @{} check failed ({} in a row): {}".format(
-                    acc["username"], acc["fails"], e))
-                traceback.print_exc()
-                # Warn only if failures keep happening for a long time
-                # (sources are free mirrors, a single miss is normal).
-                if acc["fails"] in (12, 72, 144):
-                    try:
-                        send_message(chat_id, "⚠️ پیج @{} مدتی است که در دسترس نیست؛ "
-                                              "دوباره تلاش می‌کنم.".format(acc["username"]))
-                    except Exception:
-                        pass
-            time.sleep(2)
+    if "--listen" in sys.argv:
+        # Stay online: instant command replies + checks every ~10 minutes.
+        listen(state)
+    else:
+        # One-shot mode: answer pending commands, check once, exit.
+        process_commands(state)
+        _check_all(state)
 
     save_state(state)
 

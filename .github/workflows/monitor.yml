@@ -1,15 +1,13 @@
 name: Twitter Monitor
 
 on:
-  push:
-    branches: [main]        # also runs right after every change
+  workflow_dispatch:          # manual start / chain restart
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (UTC)
-  workflow_dispatch:          # allows manual "Run workflow" button
+    - cron: "*/30 * * * *"    # watchdog: if the chain ever dies, restart it
 
 permissions:
   contents: write
-  actions: write              # lets the job start the next run itself
+  actions: write              # lets the job start the next listener itself
 
 concurrency:
   group: twitter-monitor
@@ -18,7 +16,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -31,11 +29,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run bot
+      - name: Run bot (always-on listener)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TWITTER_API_KEY: ${{ secrets.TWITTER_API_KEY }}   # optional, not needed
-        run: python bot.py
+        run: python bot.py --listen
 
       - name: Commit state
         run: |
@@ -57,10 +55,8 @@ jobs:
             done
           fi
 
-      - name: Wait ~9 minutes, then start the next run (keeps the loop reliable)
+      - name: Start the next listener immediately
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          sleep 480
-          gh workflow run monitor.yml --ref main
+        run: gh workflow run monitor.yml --ref main
