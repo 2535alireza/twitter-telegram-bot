@@ -546,10 +546,28 @@ BOT_COMMANDS = [
     {"command": "help", "description": "راهنما"},
 ]
 
+# Persistent keyboard shown under the chat input, so the shortcuts are
+# always one tap away on every Telegram client.
+KEYBOARD = {
+    "keyboard": [
+        [{"text": "/add"}, {"text": "/remove"}],
+        [{"text": "/send"}, {"text": "/list"}],
+        [{"text": "/help"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+
 
 def cmd_start(state, chat_id):
     state["chat_id"] = chat_id
-    send_message(chat_id, HELP_TEXT)
+    tg_call("sendMessage", data={
+        "chat_id": chat_id,
+        "text": HELP_TEXT,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+        "reply_markup": json.dumps(KEYBOARD),
+    })
 
 
 def cmd_add(state, chat_id, arg):
@@ -819,7 +837,7 @@ def main():
         tg_call("setMyCommands", data={"commands": BOT_COMMANDS})
         tg_call("setChatMenuButton",
                 data={"menu_button": {"type": "commands"}})
-        log("command menu registered")
+        log("commands registered: {}".format(tg_call("getMyCommands")))
     except Exception as e:
         log("setMyCommands failed: {}".format(e))
 
