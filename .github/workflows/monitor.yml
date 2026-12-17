@@ -41,7 +41,7 @@ jobs:
         run: |
           git config user.name "twitter-monitor-bot"
           git config user.email "actions@github.com"
-          git add -A -- state.bin state.json
+          git add -A
           if git diff --cached --quiet; then
             echo "No state change"
           else
