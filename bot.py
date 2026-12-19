@@ -4,9 +4,10 @@
 Telegram bot that watches Twitter/X pages and forwards their latest posts
 (text, photos, videos) to Telegram. Runs every 10 minutes via GitHub Actions.
 
-FREE: no Twitter API key and no payment needed. Tweets come from free public
-mirror services (nitter RSS feeds). If you later add a TWITTER_API_KEY secret
-(twitterapi.io), the bot uses it as the preferred source.
+No key is needed for public mirrors. To prefer a metered account timeline,
+pass SORSA_API_KEY to the bot process. This makes at most one Sorsa request
+per fetch_tweets call. TWITTER_API_KEY selects the legacy source when Sorsa
+is unset. The free sources are still available if the chosen API fails.
 
 Accounts and settings live in state.json, which this script commits back to
 the repository so state survives between runs.
@@ -31,6 +32,7 @@ from cryptography.fernet import Fernet
 import requests
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+SORSA_API_KEY = os.getenv("SORSA_API_KEY", "").strip()
 TWITTER_API_KEY = os.environ.get("TWITTER_API_KEY", "")  # optional
 
 STATE_FILE = "state.json"       # legacy, plain (only used to migrate old data)
@@ -267,15 +269,17 @@ def send_tweet(chat_id, tweet):
 
 
 # --------------------------------------------------------------------------
-# Twitter data sources (free)
+# Twitter data sources
 # --------------------------------------------------------------------------
 
 def fetch_tweets(username, rounds=1):
-    """Try several free sources; return tweets normalized to one shape:
+    """Try configured and public sources; return tweets normalized to one shape:
     {"id", "url", "text", "author":{"name","userName"}, "mediaPhotos", "mediaVideos"}.
-    Tweets are newest first. With rounds > 1 the whole chain is retried."""
+    Tweets are newest first. Extra rounds skip metered Sorsa requests."""
     attempts = []
-    if TWITTER_API_KEY:
+    if SORSA_API_KEY:
+        attempts.append(("Sorsa", lambda: fetch_sorsa(username)))
+    elif TWITTER_API_KEY:
         attempts.append(("twitterapi.io", lambda: fetch_twitterapi(username)))
     instances = list(NITTER_INSTANCES)
     if _preferred_nitter[0] in instances:
@@ -291,6 +295,8 @@ def fetch_tweets(username, rounds=1):
             time.sleep(10)
         errors = []
         for name, fn in attempts:
+            if round_no and name == "Sorsa":
+                continue  # A timeout can still consume the page quota.
             try:
                 tweets = fn()
             except Exception as e:
@@ -307,6 +313,57 @@ def fetch_tweets(username, rounds=1):
         last_error = "no source had data: " + ", ".join(errors)
         log(last_error)
     raise RuntimeError(last_error)
+
+
+def fetch_sorsa(username):
+    """One page of original posts in the same shape as the mirror results."""
+    handle = username.lstrip("@")
+    resp = session.post(
+        "https://api.sorsa.io/v3/user-tweets",
+        headers={"ApiKey": SORSA_API_KEY},
+        json={"username": handle, "type": "posts", "with_replies": False},
+        timeout=60, allow_redirects=False,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError("Sorsa HTTP {}".format(resp.status_code))
+
+    tweets = []
+    for t in resp.json()["tweets"]:
+        if not isinstance(t, dict) or t.get("is_reply") or t.get("retweeted_status"):
+            continue
+        tid = str(t.get("id") or "")
+        if not tid.isdigit():
+            continue
+        user = t.get("user") or {}
+        author = user.get("username") or handle
+        if not re.fullmatch(r"[a-zA-Z0-9_]{1,15}", author):
+            continue
+        photos, videos = [], []
+        for media in t.get("entities") or []:
+            if not isinstance(media, dict):
+                continue
+            link = media.get("link") or ""
+            if media.get("type") == "photo" and link.startswith("https://pbs.twimg.com/"):
+                photos.append(link)
+            elif media.get("type") in ("video", "gif", "animated_gif"):
+                mp4s = [(v.get("bitrate") or 0, v["url"])
+                        for v in media.get("variants") or []
+                        if v.get("content_type") == "video/mp4"
+                        and (v.get("url") or "").startswith("https://video.twimg.com/")]
+                urls = [u for _, u in sorted(mp4s, reverse=True)]
+                if not urls and link.startswith("https://video.twimg.com/"):
+                    urls = [link]
+                if urls:
+                    videos.append({"urls": urls})
+        tweets.append({
+            "id": tid,
+            "url": "https://x.com/{}/status/{}".format(author, tid),
+            "text": t.get("full_text") or "",
+            "author": {"name": user.get("display_name") or author, "userName": author},
+            "mediaPhotos": photos,
+            "mediaVideos": videos,
+        })
+    return tweets
 
 
 # ---- source 1: twitterapi.io (optional, if a key is configured) ----------
