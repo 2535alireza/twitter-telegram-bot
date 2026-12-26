@@ -233,6 +233,12 @@ def send_tweet(chat_id, tweet):
     caption = build_caption(tweet)
     photos, videos = extract_media(tweet)
 
+    # A video tweet whose URL could not be resolved at fetch time gets one
+    # more resolution attempt right before sending.
+    if not videos and not photos and tweet.get("_video_tweet"):
+        tweet["mediaVideos"] = resolve_video(tweet["_video_tweet"])
+        photos, videos = extract_media(tweet)
+
     # Videos: try the biggest quality first, then smaller ones; if none
     # fits (Telegram caps uploads at 50 MB), send the link instead.
     for v in videos:
@@ -366,8 +372,43 @@ def nitter_media_url(u):
     return "https://{}/{}".format(host, urllib.parse.unquote(rest))
 
 
+def _mp4_urls_from_variants(variants):
+    """Return mp4 variant urls, highest bitrate first."""
+    pairs = []
+    for x in variants or []:
+        url = x.get("url")
+        kind = str(x.get("content_type") or x.get("container") or "").lower()
+        if url and ("video/mp4" in kind or kind == "mp4"):
+            pairs.append((x.get("bitrate") or 0, url))
+    return [u for _, u in sorted(pairs, key=lambda p: -p[0])]
+
+
 def resolve_video(tid):
-    """Get the direct video URL of one tweet from the public syndication API."""
+    """Direct video URLs of one tweet, highest quality first.
+    FxTwitter's free public API first (no key, reliable); the syndication
+    API is the fallback."""
+    # 1) FxTwitter
+    try:
+        r = session.get("https://api.fxtwitter.com/status/" + tid,
+                        headers={"Accept": "application/json"}, timeout=30)
+        r.raise_for_status()
+        d = r.json()
+        videos = []
+        for v in ((d.get("tweet") or {}).get("media") or {}).get("videos") or []:
+            urls = []
+            if v.get("url"):  # fxtwitter points this at the best mp4
+                urls.append(v["url"])
+            for u in _mp4_urls_from_variants(v.get("variants")):
+                if u not in urls:
+                    urls.append(u)
+            if urls:
+                videos.append({"urls": urls})
+        if videos:
+            return videos
+    except Exception as e:
+        log("fxtwitter resolve failed for tweet {}: {}".format(tid, e))
+
+    # 2) syndication
     try:
         token = re.sub(r"(0+|\.)", "", str(int(tid) / 1e15 * math.pi))
         r = session.get("https://cdn.syndication.twimg.com/tweet-result",
@@ -385,11 +426,8 @@ def resolve_video(tid):
         media = (legacy.get("extended_entities") or {}).get("media") or []
     for m in media:
         if m.get("type") in ("video", "animated_gif"):
-            variants = (m.get("video_info") or {}).get("variants") or []
-            mp4s = [(v.get("bitrate") or 0, v.get("url")) for v in variants
-                    if str(v.get("content_type") or "").lower() == "video/mp4" and v.get("url")]
-            if mp4s:
-                urls = [u for _, u in sorted(mp4s, key=lambda p: -p[0])]
+            urls = _mp4_urls_from_variants((m.get("video_info") or {}).get("variants"))
+            if urls:
                 videos.append({"urls": urls})
     return videos
 
@@ -416,17 +454,23 @@ def fetch_nitter(base, username):
             if real and "/media/" in real:
                 photos.append(real)
         videos = []
+        video_tweet = None
         if re.search(r"\bVideo\b", desc):
             videos = resolve_video(tid)
+            if not videos:
+                video_tweet = tid  # retry resolution when the tweet is sent
         creator = item.findtext("{http://purl.org/dc/elements/1.1/}creator") or "@" + username
-        tweets.append({
+        entry = {
             "id": tid,
             "url": "https://x.com/{}/status/{}".format(username, tid),
             "text": title,
             "author": {"name": creator.lstrip("@") or username, "userName": username},
             "mediaPhotos": photos[:MAX_MEDIA_PER_TWEET],
             "mediaVideos": videos,
-        })
+        }
+        if video_tweet:
+            entry["_video_tweet"] = video_tweet
+        tweets.append(entry)
     return tweets
 
 
