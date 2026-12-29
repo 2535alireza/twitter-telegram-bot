@@ -99,7 +99,10 @@ def load_state():
     for acc in state["accounts"]:
         acc.setdefault("seen", [])
         acc.setdefault("events", [])
-        acc.setdefault("added_at", 0)
+        if not acc.get("added_at"):
+            # Legacy accounts (added before this feature): count membership
+            # from now onward. New /add commands record the exact time.
+            acc["added_at"] = int(time.time())
     _set_state_marker(state)
     return state
 
