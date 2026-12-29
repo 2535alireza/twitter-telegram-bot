@@ -13,6 +13,7 @@ the repository so state survives between runs.
 """
 
 import base64
+import email.utils
 import hashlib
 import html as html_mod
 import json
@@ -25,6 +26,7 @@ import time
 import traceback
 import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime
 
 from cryptography.fernet import Fernet
 
@@ -96,6 +98,8 @@ def load_state():
     state.setdefault("accounts", [])
     for acc in state["accounts"]:
         acc.setdefault("seen", [])
+        acc.setdefault("events", [])
+        acc.setdefault("added_at", 0)
     _set_state_marker(state)
     return state
 
@@ -139,18 +143,21 @@ def get_updates(offset, timeout=15):
     result = tg_call("getUpdates", data={
         "offset": offset,
         "timeout": timeout,
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
     }, timeout=timeout + 10)
     return result or []
 
 
-def send_message(chat_id, text):
-    return tg_call("sendMessage", data={
+def send_message(chat_id, text, reply_markup=None):
+    data = {
         "chat_id": chat_id,
         "text": text[:4000],
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    })
+    }
+    if reply_markup:
+        data["reply_markup"] = reply_markup
+    return tg_call("sendMessage", data=data)
 
 
 def download_to_temp(url, suffix):
@@ -339,10 +346,17 @@ def fetch_twitterapi(username):
             if mp4s:
                 urls = [u for _, u in sorted(mp4s, key=lambda p: -p[0])]
                 videos.append({"urls": urls})
+        ts = 0
+        try:
+            ts = int(datetime.strptime(t.get("createdAt") or "",
+                                       "%a %b %d %H:%M:%S %z %Y").timestamp())
+        except Exception:
+            ts = 0
         tweets.append({
             "id": t.get("id"),
             "url": t.get("url"),
             "text": t.get("text") or "",
+            "ts": ts,
             "author": {"name": author.get("name") or username,
                        "userName": author.get("userName") or username},
             "mediaPhotos": photos,
@@ -460,10 +474,17 @@ def fetch_nitter(base, username):
             if not videos:
                 video_tweet = tid  # retry resolution when the tweet is sent
         creator = item.findtext("{http://purl.org/dc/elements/1.1/}creator") or "@" + username
+        ts = 0
+        try:
+            ts = int(email.utils.parsedate_to_datetime(
+                item.findtext("pubDate")).timestamp())
+        except Exception:
+            ts = 0
         entry = {
             "id": tid,
             "url": "https://x.com/{}/status/{}".format(username, tid),
             "text": title,
+            "ts": ts,
             "author": {"name": creator.lstrip("@") or username, "userName": username},
             "mediaPhotos": photos[:MAX_MEDIA_PER_TWEET],
             "mediaVideos": videos,
@@ -505,10 +526,17 @@ def fetch_syndication(username):
                     videos.append({"urls": urls})
             elif m.get("media_url_https"):
                 photos.append(m["media_url_https"])
+        ts = 0
+        try:
+            ts = int(datetime.strptime(legacy.get("created_at") or "",
+                                       "%a %b %d %H:%M:%S %z %Y").timestamp())
+        except Exception:
+            ts = 0
         tweets.append({
             "id": tid,
             "url": "https://x.com/{}/status/{}".format(username, tid),
             "text": full,
+            "ts": ts,
             "author": {"name": author.get("name") or username,
                        "userName": author.get("screen_name") or username},
             "mediaPhotos": photos,
@@ -577,6 +605,7 @@ HELP_TEXT = (
     "➕ /add نام_پیج — اضافه‌کردن پیج و فرستادن آخرین پست‌های مدیادارش\n"
     "➖ /remove نام_پیج — حذف یک پیج\n"
     "📤 /send نام_پیج — ارسال مجدد آخرین مدیاهای یک پیج\n"
+    "📊 /stats — آمار فعالیت هر پیج (هفته/ماه/از ابتدا) با دکمهٔ حذف\n"
     "📋 /list — نمایش پیج‌های ثبت‌شده\n"
     "❓ /help — همین راهنما"
 )
@@ -586,6 +615,7 @@ BOT_COMMANDS = [
     {"command": "add", "description": "اضافه‌کردن پیج، مثل /add cnn"},
     {"command": "remove", "description": "حذف پیج، مثل /remove cnn"},
     {"command": "send", "description": "ارسال مجدد آخرین مدیاها، مثل /send cnn"},
+    {"command": "stats", "description": "آمار فعالیت پیج‌ها و حذف کم‌کارها"},
     {"command": "list", "description": "لیست پیج‌های ثبت‌شده"},
     {"command": "help", "description": "راهنما"},
 ]
@@ -595,8 +625,8 @@ BOT_COMMANDS = [
 KEYBOARD = {
     "keyboard": [
         [{"text": "/add"}, {"text": "/remove"}],
-        [{"text": "/send"}, {"text": "/list"}],
-        [{"text": "/help"}],
+        [{"text": "/send"}, {"text": "/stats"}],
+        [{"text": "/list"}, {"text": "/help"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -644,6 +674,8 @@ def cmd_add(state, chat_id, arg):
         "last_id": newest.get("id"),
         "fails": 0,
         "seen": [],
+        "events": [],
+        "added_at": int(time.time()),
     }
     state["accounts"].append(acc)
     send_message(
@@ -659,6 +691,7 @@ def cmd_add(state, chat_id, arg):
         except Exception as e:
             log("backfill send failed: {}".format(e))
     _remember_seen(acc, tweets)
+    record_events(acc, tweets)
     if backfill:
         send_message(chat_id, "📤 {} پست اخیر از @{} فرستاده شد. از این به بعد فقط پست‌های تازه می‌آیند.".format(
             len(backfill), acc["username"]))
@@ -710,12 +743,72 @@ def cmd_send(state, chat_id, arg):
         except Exception as e:
             log("re-send failed: {}".format(e))
     _remember_seen(acc, tweets)
+    record_events(acc, tweets)
     if send_list:
         send_message(chat_id, "✅ {} پست از @{} ارسال شد.".format(len(send_list), username))
 
 
+def cmd_stats(state, chat_id):
+    """Activity report per page: posts/photos/videos in the last week,
+    last month and since the page was added; with a delete button each."""
+    if not state["accounts"]:
+        send_message(chat_id, "هنوز پیجی اضافه نشده.")
+        return
+    now = int(time.time())
+    lines = ["📊 آمار فعالیت پیج‌ها:\n"]
+    buttons = []
+    for acc in state["accounts"]:
+        ev = acc.get("events") or []
+        w, phw, vw = _agg_events(ev, now - 7 * 86400)
+        mo, phm, vm = _agg_events(ev, now - 30 * 86400)
+        a, pha, va = _agg_events(ev, 0)
+        added = acc.get("added_at") or 0
+        if added:
+            days = max(1, round((now - added) / 86400))
+            lines.append("🐦 <b>@{}</b> — {} روز پیش اضافه شد".format(
+                html_escape(acc["username"]), days))
+        else:
+            lines.append("🐦 <b>@{}</b>".format(html_escape(acc["username"])))
+        lines.append("   هفته اخیر: {} پست ({} عکس، {} ویدیو)".format(w, phw, vw))
+        lines.append("   ماه اخیر: {} پست ({} عکس، {} ویدیو)".format(mo, phm, vm))
+        lines.append("   از ابتدا: {} پست ({} عکس، {} ویدیو)".format(a, pha, va))
+        if w == 0:
+            lines.append("   ⚠️ این هفته هیچ پستی نداشته — کاندیدای حذف.")
+        lines.append("")
+        buttons.append([{"text": "🗑 حذف @{}".format(acc["username"]),
+                         "callback_data": "del:" + acc["username"]}])
+    lines.append("📌 آمار از لحظهٔ اضافه‌شدن با نسخهٔ جدید ربات شمرده می‌شود؛ "
+                 "برای پیج‌های قدیمی، پس از اولین چک، ۲۰ پست اخیرشان هم لحاظ می‌شود.")
+    send_message(chat_id, "\n".join(lines),
+                 reply_markup=json.dumps({"inline_keyboard": buttons}))
+
+
+def _handle_callback(state, cq, chat_id):
+    try:
+        tg_call("answerCallbackQuery", data={"callback_query_id": cq.get("id")})
+    except Exception:
+        pass
+    data = cq.get("data") or ""
+    if not data.startswith("del:"):
+        return
+    from_chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or chat_id
+    if chat_id and from_chat != chat_id:
+        return  # only the owner's chat
+    username = data[4:]
+    for i, acc in enumerate(state["accounts"]):
+        if acc["username"].lower() == username.lower():
+            state["accounts"].pop(i)
+            send_message(chat_id, "✅ پیج @{} حذف شد.".format(acc["username"]))
+            return
+    send_message(chat_id, "⚠️ پیج @{} در لیست نیست.".format(username))
+
+
 def handle_update(state, upd, chat_id):
     state["update_offset"] = upd["update_id"] + 1
+    cq = upd.get("callback_query")
+    if cq:
+        _handle_callback(state, cq, chat_id)
+        return
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
     from_chat = (msg.get("chat") or {}).get("id")
@@ -736,6 +829,8 @@ def handle_update(state, upd, chat_id):
             cmd_remove(state, from_chat, arg)
         elif command == "/send":
             cmd_send(state, from_chat, arg)
+        elif command == "/stats":
+            cmd_stats(state, from_chat)
         elif command == "/list":
             cmd_list(state, from_chat)
         else:
@@ -832,6 +927,32 @@ def _remember_seen(acc, tweets):
     acc["seen"] = list(seen)[-200:]
 
 
+def record_events(acc, tweets):
+    """Remember every post the page published (id, time, media counts)
+    so /stats can report activity per period."""
+    events = acc.get("events") or []
+    have = {e.get("id") for e in events}
+    for t in tweets:
+        tid = t.get("id")
+        if not tid or tid in have:
+            continue
+        photos, videos = extract_media(t)
+        events.append({
+            "id": tid,
+            "ts": t.get("ts") or int(time.time()),
+            "ph": len(photos or []),
+            "v": len(videos or []),
+        })
+    acc["events"] = events[-500:]
+
+
+def _agg_events(events, since):
+    posts = sum(1 for e in events if e.get("ts", 0) >= since)
+    ph = sum(e.get("ph", 0) for e in events if e.get("ts", 0) >= since)
+    v = sum(e.get("v", 0) for e in events if e.get("ts", 0) >= since)
+    return posts, ph, v
+
+
 def check_account(state, acc, chat_id):
     tweets = fetch_tweets(acc["username"])
     if not tweets:
@@ -858,6 +979,7 @@ def check_account(state, acc, chat_id):
     # Whatever is in the feed right now counts as seen, so the next run
     # never repeats it (this is what stops the duplicate videos).
     _remember_seen(acc, tweets)
+    record_events(acc, tweets)
     acc["last_id"] = tweets[0].get("id") or acc.get("last_id")
     if fresh:
         log("sent {} new tweets from @{}".format(len(fresh), acc["username"]))
