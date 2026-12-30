@@ -402,9 +402,25 @@ def _mp4_urls_from_variants(variants):
 
 def resolve_video(tid):
     """Direct video URLs of one tweet, highest quality first.
-    FxTwitter's free public API first (no key, reliable); the syndication
-    API is the fallback."""
-    # 1) FxTwitter
+    vxTwitter first (free, no key, reliable), then FxTwitter, then the
+    syndication API as the last resort."""
+    # 1) vxTwitter
+    try:
+        r = session.get("https://api.vxtwitter.com/status/" + tid,
+                        headers={"Accept": "application/json"}, timeout=30)
+        r.raise_for_status()
+        d = r.json()
+        videos = []
+        for m in d.get("media_extended") or []:
+            url = m.get("url")
+            if url and m.get("type") in ("video", "gif"):
+                videos.append({"urls": [url]})
+        if videos:
+            return videos
+    except Exception as e:
+        log("vxtwitter resolve failed for tweet {}: {}".format(tid, e))
+
+    # 2) FxTwitter
     try:
         r = session.get("https://api.fxtwitter.com/status/" + tid,
                         headers={"Accept": "application/json"}, timeout=30)
@@ -425,7 +441,7 @@ def resolve_video(tid):
     except Exception as e:
         log("fxtwitter resolve failed for tweet {}: {}".format(tid, e))
 
-    # 2) syndication
+    # 3) syndication
     try:
         token = re.sub(r"(0+|\.)", "", str(int(tid) / 1e15 * math.pi))
         r = session.get("https://cdn.syndication.twimg.com/tweet-result",
@@ -614,11 +630,11 @@ HELP_TEXT = (
 )
 
 BOT_COMMANDS = [
-    {"command": "start", "description": "شروع و راهنما"},
-    {"command": "add", "description": "اضافه‌کردن پیج، مثل /add cnn"},
+    {"command": "start", "description": "منو و راهنما"},
+    {"command": "add", "description": "افزودن پیج، مثل /add cnn"},
     {"command": "remove", "description": "حذف پیج، مثل /remove cnn"},
-    {"command": "send", "description": "ارسال مجدد آخرین مدیاها، مثل /send cnn"},
-    {"command": "stats", "description": "آمار فعالیت پیج‌ها و حذف کم‌کارها"},
+    {"command": "send", "description": "ارسال مجدد مدیاها، مثل /send cnn"},
+    {"command": "stats", "description": "گزارش کامل فعالیت هر پیج"},
     {"command": "list", "description": "لیست پیج‌های ثبت‌شده"},
     {"command": "help", "description": "راهنما"},
 ]
@@ -635,6 +651,16 @@ KEYBOARD = {
     "is_persistent": True,
 }
 
+# Panel menu with quick-action buttons (sent by /start).
+MENU_KB = {"inline_keyboard": [
+    [{"text": "➕ افزودن پیج", "callback_data": "menu:add"},
+     {"text": "📊 گزارش پیج‌ها", "callback_data": "menu:stats"}],
+    [{"text": "📤 ارسال مجدد مدیا", "callback_data": "menu:send"},
+     {"text": "📋 لیست پیج‌ها", "callback_data": "menu:list"}],
+    [{"text": "➖ حذف پیج", "callback_data": "menu:remove"},
+     {"text": "❓ راهنما", "callback_data": "menu:help"}],
+]}
+
 
 def cmd_start(state, chat_id):
     state["chat_id"] = chat_id
@@ -645,6 +671,8 @@ def cmd_start(state, chat_id):
         "disable_web_page_preview": True,
         "reply_markup": json.dumps(KEYBOARD),
     })
+    send_message(chat_id, "👇 منوی ربات — دکمهٔ کاری‌ات را بزن:",
+                 reply_markup=json.dumps(MENU_KB))
 
 
 def cmd_add(state, chat_id, arg):
@@ -792,6 +820,21 @@ def _handle_callback(state, cq, chat_id):
     except Exception:
         pass
     data = cq.get("data") or ""
+    if data.startswith("menu:"):
+        what = data[5:]
+        if what == "add":
+            send_message(chat_id, "نام پیج را بفرست. مثال:\n/add cnn")
+        elif what == "send":
+            send_message(chat_id, "نام پیج را بفرست. مثال:\n/send cnn")
+        elif what == "remove":
+            send_message(chat_id, "نام پیج را بفرست. مثال:\n/remove cnn")
+        elif what == "stats":
+            cmd_stats(state, chat_id)
+        elif what == "list":
+            cmd_list(state, chat_id)
+        elif what == "help":
+            send_message(chat_id, HELP_TEXT, reply_markup=json.dumps(KEYBOARD))
+        return
     if not data.startswith("del:"):
         return
     from_chat = ((cq.get("message") or {}).get("chat") or {}).get("id") or chat_id
@@ -832,7 +875,7 @@ def handle_update(state, upd, chat_id):
             cmd_remove(state, from_chat, arg)
         elif command == "/send":
             cmd_send(state, from_chat, arg)
-        elif command == "/stats":
+        elif command in ("/stats", "/report"):
             cmd_stats(state, from_chat)
         elif command == "/list":
             cmd_list(state, from_chat)
