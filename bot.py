@@ -95,6 +95,7 @@ def load_state():
             state = {}
     state.setdefault("chat_id", None)
     state.setdefault("update_offset", None)
+    state.setdefault("nitter", None)
     state.setdefault("accounts", [])
     for acc in state["accounts"]:
         acc.setdefault("seen", [])
@@ -103,6 +104,8 @@ def load_state():
             # Legacy accounts (added before this feature): count membership
             # from now onward. New /add commands record the exact time.
             acc["added_at"] = int(time.time())
+    if state.get("nitter"):
+        _preferred_nitter[0] = state["nitter"]
     _set_state_marker(state)
     return state
 
@@ -935,6 +938,8 @@ def listen(state):
         if time.time() >= next_check:
             _check_all(state)
             next_check = time.time() + CHECK_INTERVAL
+        if _preferred_nitter[0]:
+            state["nitter"] = _preferred_nitter[0]
         save_state(state)
     log("listener cycle finished")
 
@@ -1045,8 +1050,13 @@ def main():
         return
 
     # Keep the Telegram command menu (the ☰ button in the chat) up to date.
+    # Delete first, then register again in both scopes, so every client
+    # picks up the fresh list.
     try:
+        tg_call("deleteMyCommands")
         tg_call("setMyCommands", data={"commands": BOT_COMMANDS})
+        tg_call("setMyCommands", data={"commands": BOT_COMMANDS,
+                "scope": {"type": "bot_command_scope_all_private_chats"}})
         tg_call("setChatMenuButton",
                 data={"menu_button": {"type": "commands"}})
         log("commands registered: {}".format(tg_call("getMyCommands")))
@@ -1054,6 +1064,16 @@ def main():
         log("setMyCommands failed: {}".format(e))
 
     state = load_state()
+
+    # Show the panel menu once automatically, so the shortcuts are visible
+    # without the user having to know /start.
+    if state.get("chat_id") and not state.get("panel_sent"):
+        try:
+            send_message(state["chat_id"], "👇 منوی ربات — دکمهٔ کاری‌ات را بزن:",
+                         reply_markup=json.dumps(MENU_KB))
+            state["panel_sent"] = True
+        except Exception as e:
+            log("panel send failed: {}".format(e))
 
     if "--listen" in sys.argv:
         # Stay online: instant command replies + checks every ~10 minutes.
